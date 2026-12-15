@@ -5,6 +5,8 @@ export interface FreeProvider {
   keyEnv: string;
   modelEnv: string;
   defaultModel: string;
+  /** 모델을 비워 두면 제공사의 무료 모델 목록에서 골라 돌려쓴다 (OpenRouter) */
+  listsFreeModels?: boolean;
 }
 
 /** 기본 순서. 요청마다 시작 위치를 돌려 부하를 나눈다. 모델은 `<NAME>_MODEL` 환경변수로 바꿀 수 있다. */
@@ -42,6 +44,7 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = [
     baseUrl: 'https://openrouter.ai/api/v1',
     keyEnv: 'OPENROUTER_API_KEY',
     modelEnv: 'OPENROUTER_MODEL',
-    defaultModel: 'meta-llama/llama-3.3-70b-instruct:free',
+    defaultModel: '',
+    listsFreeModels: true,
   },
 ];

@@ -133,4 +133,44 @@ describe('AiRelayService', () => {
       86_400,
     );
   });
+
+  it('OpenRouter는 무료·도구 지원 모델 목록을 받아 실패한 모델 다음 모델로 넘어간다', async () => {
+    const service = create({ OPENROUTER_API_KEY: 'or' });
+    respond(200, {
+      data: [
+        {
+          id: 'a:free',
+          pricing: { prompt: '0', completion: '0' },
+          supported_parameters: ['tools'],
+        },
+        {
+          id: 'paid',
+          pricing: { prompt: '1', completion: '1' },
+          supported_parameters: ['tools'],
+        },
+        {
+          id: 'b:free',
+          pricing: { prompt: '0', completion: '0' },
+          supported_parameters: ['tools'],
+        },
+        {
+          id: 'c:free',
+          pricing: { prompt: '0', completion: '0' },
+          supported_parameters: [],
+        },
+      ],
+    });
+    respond(404, { error: { message: 'unavailable for free' } });
+    respond(200, reply);
+
+    await expect(service.complete(dto, 'ip')).resolves.toEqual(reply);
+
+    const models = fetchMock.mock.calls
+      .slice(1)
+      .map(([, init]) => JSON.parse(init.body).model);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      'https://openrouter.ai/api/v1/models',
+    );
+    expect(models).toEqual(['a:free', 'b:free']);
+  });
 });

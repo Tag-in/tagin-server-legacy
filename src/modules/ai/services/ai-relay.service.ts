@@ -21,15 +21,28 @@ interface ReadyProvider extends FreeProvider {
   model: string;
 }
 
+interface Attempt {
+  provider: ReadyProvider;
+  model: string;
+}
+
 interface Failure {
-  provider: string;
+  attempt: string;
   status: number;
   detail: string;
+}
+
+interface ModelEntry {
+  id: string;
+  pricing?: { prompt?: string; completion?: string };
+  supported_parameters?: string[];
 }
 
 const TIMEOUT_MS = 45_000;
 const COOLDOWN_MS = 60_000;
 const DAY_SECONDS = 86_400;
+const FREE_MODEL_TRIES = 4;
+const FREE_LIST_TTL_MS = 10 * 60_000;
 
 /**
  * 서비스가 가진 무료 AI 키로 OpenAI 호환 요청을 중계한다.
@@ -42,6 +55,10 @@ export class AiRelayService {
   private readonly providers: ReadyProvider[];
   private readonly dailyLimit: number;
   private readonly cooldownUntil = new Map<string, number>();
+  private readonly freeModels = new Map<
+    string,
+    { ids: string[]; until: number }
+  >();
   private nextStart = 0;
 
   constructor(
@@ -74,20 +91,19 @@ export class AiRelayService {
 
     const failures: Failure[] = [];
 
-    for (const provider of this.order()) {
+    for (const attempt of await this.attempts(failures)) {
+      const name = nameOf(attempt);
+
       try {
-        return await this.send(provider, dto);
+        return await this.send(attempt, dto);
       } catch (error) {
-        const failure = this.toFailure(provider, error);
+        const failure = this.toFailure(name, error);
 
         failures.push(failure);
         this.logger.warn(
-          `무료 AI ${failure.provider} 실패 (${failure.status}): ${failure.detail}`,
+          `무료 AI ${failure.attempt} 실패 (${failure.status}): ${failure.detail}`,
         );
-
-        if (failure.status === 429 || failure.status >= 500) {
-          this.cooldownUntil.set(provider.name, Date.now() + COOLDOWN_MS);
-        }
+        this.cooldownUntil.set(name, Date.now() + COOLDOWN_MS);
       }
     }
 
@@ -103,25 +119,71 @@ export class AiRelayService {
     );
   }
 
-  /** 시작 위치를 돌리고, 쉬는 중인 제공사는 뒤로 보낸다 */
-  private order(): ReadyProvider[] {
-    const count = this.providers.length;
-    const start = this.nextStart % count;
+  /** 제공사·모델 시도 순서. 시작 위치를 돌리고, 최근 실패해 쉬는 중인 것은 뒤로 보낸다 */
+  private async attempts(failures: Failure[]): Promise<Attempt[]> {
+    const start = this.nextStart;
 
-    this.nextStart = start + 1;
+    this.nextStart += 1;
 
-    const rotated = [
-      ...this.providers.slice(start),
-      ...this.providers.slice(0, start),
-    ];
+    const providers = rotate(this.providers, start);
+    const attempts: Attempt[] = [];
+
+    for (const provider of providers) {
+      try {
+        const models = await this.modelsOf(provider);
+        const tried = rotate(models, start).slice(0, FREE_MODEL_TRIES);
+
+        attempts.push(...tried.map((model) => ({ provider, model })));
+      } catch (error) {
+        failures.push(this.toFailure(provider.name, error));
+      }
+    }
+
     const now = Date.now();
-    const isResting = (provider: ReadyProvider) =>
-      (this.cooldownUntil.get(provider.name) ?? 0) > now;
+    const isResting = (attempt: Attempt) =>
+      (this.cooldownUntil.get(nameOf(attempt)) ?? 0) > now;
 
     return [
-      ...rotated.filter((provider) => !isResting(provider)),
-      ...rotated.filter(isResting),
+      ...attempts.filter((attempt) => !isResting(attempt)),
+      ...attempts.filter(isResting),
     ];
+  }
+
+  /** 정한 모델이 있으면 그것을, 없으면 제공사의 무료·도구 지원 모델 목록을 쓴다 */
+  private async modelsOf(provider: ReadyProvider): Promise<string[]> {
+    if (provider.model !== '' || provider.listsFreeModels !== true) {
+      return [provider.model];
+    }
+
+    const cached = this.freeModels.get(provider.name);
+
+    if (cached !== undefined && cached.until > Date.now()) {
+      return cached.ids;
+    }
+
+    const response = await fetch(`${provider.baseUrl}/models`, {
+      headers: { Authorization: `Bearer ${provider.key}` },
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+
+    if (!response.ok) {
+      throw new UpstreamError(
+        response.status,
+        '무료 모델 목록을 받지 못했습니다',
+      );
+    }
+
+    const body = (await response.json()) as { data?: ModelEntry[] };
+    const ids = (body.data ?? [])
+      .filter(isFreeWithTools)
+      .map((entry) => entry.id);
+
+    this.freeModels.set(provider.name, {
+      ids,
+      until: Date.now() + FREE_LIST_TTL_MS,
+    });
+
+    return ids;
   }
 
   private async countDaily(clientId: string): Promise<void> {
@@ -142,11 +204,11 @@ export class AiRelayService {
   }
 
   private async send(
-    provider: ReadyProvider,
+    { provider, model }: Attempt,
     dto: ChatCompletionDto,
   ): Promise<unknown> {
     const body: Record<string, unknown> = {
-      model: provider.model,
+      model,
       messages: dto.messages,
     };
 
@@ -173,19 +235,37 @@ export class AiRelayService {
     return response.json();
   }
 
-  private toFailure(provider: ReadyProvider, error: unknown): Failure {
+  private toFailure(attempt: string, error: unknown): Failure {
     if (error instanceof UpstreamError) {
-      return {
-        provider: provider.name,
-        status: error.status,
-        detail: error.message,
-      };
+      return { attempt, status: error.status, detail: error.message };
     }
 
     const detail = error instanceof Error ? error.message : String(error);
 
-    return { provider: provider.name, status: 503, detail };
+    return { attempt, status: 503, detail };
   }
+}
+
+function nameOf({ provider, model }: Attempt): string {
+  return `${provider.name}/${model}`;
+}
+
+function rotate<T>(items: readonly T[], start: number): T[] {
+  if (items.length === 0) {
+    return [];
+  }
+
+  const offset = start % items.length;
+
+  return [...items.slice(offset), ...items.slice(0, offset)];
+}
+
+function isFreeWithTools(entry: ModelEntry): boolean {
+  const isFree =
+    entry.pricing?.prompt === '0' && entry.pricing.completion === '0';
+  const hasTools = entry.supported_parameters?.includes('tools') === true;
+
+  return isFree && hasTools;
 }
 
 class UpstreamError extends Error {
