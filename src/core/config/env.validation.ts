@@ -54,4 +54,20 @@ export const envValidationSchema = Joi.object({
   DOWNLOAD_ZIP_MAX_BYTES: Joi.number().integer().positive().default(2147483648),
   DOWNLOAD_ZIP_MAX_FILES: Joi.number().integer().positive().default(5000),
   TRASH_RETENTION_DAYS: Joi.number().integer().min(1).default(30),
+
+  // 무료 AI 중계 (/api/ai). 키를 넣은 제공사만 돌려 쓴다. 비우면 그 제공사는 건너뛴다.
+  GEMINI_API_KEY: Joi.string().allow('').default(''),
+  GEMINI_MODEL: Joi.string().allow('').default(''),
+  GROQ_API_KEY: Joi.string().allow('').default(''),
+  GROQ_MODEL: Joi.string().allow('').default(''),
+  CEREBRAS_API_KEY: Joi.string().allow('').default(''),
+  CEREBRAS_MODEL: Joi.string().allow('').default(''),
+  MISTRAL_API_KEY: Joi.string().allow('').default(''),
+  MISTRAL_MODEL: Joi.string().allow('').default(''),
+  OPENROUTER_API_KEY: Joi.string().allow('').default(''),
+  OPENROUTER_MODEL: Joi.string().allow('').default(''),
+  // 무료 AI 요청 한도 (클라이언트 IP별 하루)
+  AI_DAILY_LIMIT: Joi.number().integer().positive().default(300),
+  // 요청 본문 크기 한도 (AI 대화가 길어지면 기본 100kb를 넘는다)
+  BODY_LIMIT: Joi.string().default('2mb'),
 });

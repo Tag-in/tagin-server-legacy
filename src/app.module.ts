@@ -9,6 +9,7 @@ import { databaseConfig } from './core/database/database.config.js';
 import { DatabaseModule } from './core/database/database.module.js';
 import { HealthModule } from './core/health/health.module.js';
 import { RedisModule } from './core/redis/redis.module.js';
+import { AiModule } from './modules/ai/ai.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { DriveModule } from './modules/drive/drive.module.js';
 
@@ -39,6 +40,7 @@ import { DriveModule } from './modules/drive/drive.module.js';
     RedisModule,
     AuthModule,
     DriveModule,
+    AiModule,
     HealthModule,
   ],
   providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
