@@ -35,11 +35,18 @@ interface Failure {
 interface ModelEntry {
   id: string;
   pricing?: { prompt?: string; completion?: string };
+  /** OpenRouter의 지원 파라미터 */
   supported_parameters?: string[];
+  /** Groq의 지원 기능 */
+  supported_features?: string[];
+  output_modalities?: string[];
 }
 
 const TIMEOUT_MS = 45_000;
 const COOLDOWN_MS = 60_000;
+/** 없는 모델이나 도구 호출을 못 하는 모델은 하루 동안 쓰지 않는다 */
+const UNUSABLE_MS = 24 * 60 * 60_000;
+const UNUSABLE_DETAIL = /not supported|does not exist|not found|unavailable/i;
 const DAY_SECONDS = 86_400;
 const FREE_MODEL_TRIES = 4;
 const FREE_LIST_TTL_MS = 10 * 60_000;
@@ -68,8 +75,7 @@ export class AiRelayService {
     this.dailyLimit = config.getOrThrow<number>('AI_DAILY_LIMIT');
     this.providers = FREE_PROVIDERS.flatMap((provider) => {
       const key = config.get<string>(provider.keyEnv) ?? '';
-      const model =
-        config.get<string>(provider.modelEnv) || provider.defaultModel;
+      const model = config.get<string>(provider.modelEnv) ?? '';
 
       return key === '' ? [] : [{ ...provider, key, model }];
     });
@@ -95,7 +101,11 @@ export class AiRelayService {
       const name = nameOf(attempt);
 
       try {
-        return await this.send(attempt, dto);
+        const result = await this.send(attempt, dto);
+
+        this.logger.log(`무료 AI ${name} 응답`);
+
+        return result;
       } catch (error) {
         const failure = this.toFailure(name, error);
 
@@ -103,7 +113,7 @@ export class AiRelayService {
         this.logger.warn(
           `무료 AI ${failure.attempt} 실패 (${failure.status}): ${failure.detail}`,
         );
-        this.cooldownUntil.set(name, Date.now() + COOLDOWN_MS);
+        this.cooldownUntil.set(name, Date.now() + restOf(failure));
       }
     }
 
@@ -149,12 +159,27 @@ export class AiRelayService {
     ];
   }
 
-  /** 정한 모델이 있으면 그것을, 없으면 제공사의 무료·도구 지원 모델 목록을 쓴다 */
+  /**
+   * 환경변수로 정한 모델이 있으면 그것만 쓴다. 없으면 제공사의 지금 모델 목록을 받아 쓴다.
+   * 무료 모델 이름은 자주 바뀌거나 없어지므로 고정하지 않는다. 목록을 못 받으면 기본 모델을 쓴다.
+   */
   private async modelsOf(provider: ReadyProvider): Promise<string[]> {
-    if (provider.model !== '' || provider.listsFreeModels !== true) {
+    if (provider.model !== '') {
       return [provider.model];
     }
 
+    try {
+      return await this.listModels(provider);
+    } catch (error) {
+      if (provider.defaultModel === '') {
+        throw error;
+      }
+
+      return [provider.defaultModel];
+    }
+  }
+
+  private async listModels(provider: ReadyProvider): Promise<string[]> {
     const cached = this.freeModels.get(provider.name);
 
     if (cached !== undefined && cached.until > Date.now()) {
@@ -167,16 +192,18 @@ export class AiRelayService {
     });
 
     if (!response.ok) {
-      throw new UpstreamError(
-        response.status,
-        '무료 모델 목록을 받지 못했습니다',
-      );
+      throw new UpstreamError(response.status, '모델 목록을 받지 못했습니다');
     }
 
     const body = (await response.json()) as { data?: ModelEntry[] };
-    const ids = (body.data ?? [])
-      .filter(isFreeWithTools)
+    const usable = (body.data ?? [])
+      .filter((entry) => isChatModel(entry, provider.freeOnly === true))
       .map((entry) => entry.id);
+    const preferred = usable.filter((id) => id === provider.defaultModel);
+    const ids = [
+      ...preferred,
+      ...usable.filter((id) => id !== provider.defaultModel),
+    ];
 
     this.freeModels.set(provider.name, {
       ids,
@@ -246,6 +273,13 @@ export class AiRelayService {
   }
 }
 
+function restOf({ status, detail }: Failure): number {
+  const isUnusable =
+    status === 404 || (status === 400 && UNUSABLE_DETAIL.test(detail));
+
+  return isUnusable ? UNUSABLE_MS : COOLDOWN_MS;
+}
+
 function nameOf({ provider, model }: Attempt): string {
   return `${provider.name}/${model}`;
 }
@@ -260,12 +294,35 @@ function rotate<T>(items: readonly T[], start: number): T[] {
   return [...items.slice(offset), ...items.slice(0, offset)];
 }
 
-function isFreeWithTools(entry: ModelEntry): boolean {
-  const isFree =
-    entry.pricing?.prompt === '0' && entry.pricing.completion === '0';
-  const hasTools = entry.supported_parameters?.includes('tools') === true;
+/** 음성·임베딩·검열 같은 대화용이 아닌 모델 이름 */
+const NON_CHAT =
+  /whisper|tts|embed|guard|moderation|audio|speech|transcri|orpheus|playai|imagen|veo|aqa/i;
 
-  return isFree && hasTools;
+/**
+ * 도구 호출을 지원하는 대화용 모델만 고른다. 지원 정보가 있으면(OpenRouter, Groq) 그것을 따른다.
+ * 여러 회사 모델을 파는 중계(OpenRouter)는 무료 모델만 쓴다. 직접 연결한 제공사는 키 자체가 무료 등급이다.
+ */
+function isChatModel(entry: ModelEntry, freeOnly: boolean): boolean {
+  const capabilities = entry.supported_parameters ?? entry.supported_features;
+  const outputs = entry.output_modalities;
+
+  if (NON_CHAT.test(entry.id)) {
+    return false;
+  }
+
+  if (capabilities !== undefined && !capabilities.includes('tools')) {
+    return false;
+  }
+
+  if (outputs !== undefined && !outputs.includes('text')) {
+    return false;
+  }
+
+  if (!freeOnly) {
+    return true;
+  }
+
+  return entry.pricing?.prompt === '0' && entry.pricing.completion === '0';
 }
 
 class UpstreamError extends Error {

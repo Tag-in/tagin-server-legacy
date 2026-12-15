@@ -14,7 +14,13 @@ describe('AiRelayService', () => {
   const reply = { choices: [{ message: { content: '안녕하세요' } }] };
 
   const create = (env: Record<string, unknown>) => {
-    const values: Record<string, unknown> = { AI_DAILY_LIMIT: 3, ...env };
+    const values: Record<string, unknown> = {
+      AI_DAILY_LIMIT: 3,
+      GEMINI_MODEL: 'gemini-fixed',
+      GROQ_MODEL: 'groq-fixed',
+      MISTRAL_MODEL: 'mistral-fixed',
+      ...env,
+    };
     const config = {
       get: (key: string) => values[key],
       getOrThrow: (key: string) => values[key],
@@ -40,7 +46,7 @@ describe('AiRelayService', () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it('키가 있는 제공사만 쓰고, 서버가 정한 모델로 요청한다', async () => {
-    const service = create({ GROQ_API_KEY: 'groq-key', GROQ_MODEL: '' });
+    const service = create({ GROQ_API_KEY: 'groq-key' });
     respond(200, reply);
 
     await expect(service.complete(dto, '1.2.3.4')).resolves.toEqual(reply);
@@ -50,7 +56,7 @@ describe('AiRelayService', () => {
     expect(url).toBe('https://api.groq.com/openai/v1/chat/completions');
     expect(init.headers.Authorization).toBe('Bearer groq-key');
     expect(JSON.parse(init.body)).toEqual({
-      model: 'llama-3.3-70b-versatile',
+      model: 'groq-fixed',
       messages: dto.messages,
       tools: dto.tools,
     });
@@ -172,5 +178,86 @@ describe('AiRelayService', () => {
       'https://openrouter.ai/api/v1/models',
     );
     expect(models).toEqual(['a:free', 'b:free']);
+  });
+
+  it('모델을 정하지 않으면 제공사의 지금 모델 목록에서 대화용 모델을 골라 쓴다', async () => {
+    const service = create({ GROQ_API_KEY: 'q', GROQ_MODEL: '' });
+    respond(200, {
+      data: [
+        { id: 'whisper-large-v3' },
+        { id: 'llama-guard-4' },
+        { id: 'new-chat-model' },
+      ],
+    });
+    respond(200, reply);
+
+    await expect(service.complete(dto, 'ip')).resolves.toEqual(reply);
+
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(
+      'https://api.groq.com/openai/v1/models',
+    );
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body).model).toBe(
+      'new-chat-model',
+    );
+  });
+
+  it('모델 목록을 받지 못하면 기본 모델로 요청한다', async () => {
+    const service = create({ GROQ_API_KEY: 'q', GROQ_MODEL: '' });
+    respond(500, {});
+    respond(200, reply);
+
+    await expect(service.complete(dto, 'ip')).resolves.toEqual(reply);
+
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body).model).toBe(
+      'llama-3.3-70b-versatile',
+    );
+  });
+
+  it('도구 호출을 못 하는 모델은 다음 요청부터 뒤로 미룬다', async () => {
+    const service = create({ GROQ_API_KEY: 'q', GROQ_MODEL: '' });
+    respond(200, { data: [{ id: 'no-tools' }, { id: 'with-tools' }] });
+    respond(400, {
+      error: { message: '`tool calling` is not supported with this model' },
+    });
+    respond(200, reply);
+    await service.complete(dto, 'ip');
+    fetchMock.mockReset();
+    respond(200, reply);
+    respond(200, reply);
+
+    await service.complete(dto, 'ip');
+    await service.complete(dto, 'ip');
+
+    const models = fetchMock.mock.calls.map(
+      ([, init]) => JSON.parse(init.body).model,
+    );
+    expect(models).toEqual(['with-tools', 'with-tools']);
+  });
+
+  it('Groq처럼 값 정보가 있어도 직접 연결한 제공사는 도구를 지원하는 모델을 쓴다', async () => {
+    const service = create({ GROQ_API_KEY: 'q', GROQ_MODEL: '' });
+    respond(200, {
+      data: [
+        {
+          id: 'allam-2-7b',
+          pricing: { prompt: '0.1', completion: '0.1' },
+          supported_features: ['json_mode'],
+        },
+        {
+          id: 'openai/gpt-oss-120b',
+          pricing: { prompt: '0.3', completion: '0.7' },
+          supported_features: ['tools'],
+        },
+        { id: 'whisper-large-v3', output_modalities: ['transcription'] },
+      ],
+    });
+    respond(200, reply);
+
+    await service.complete(dto, 'ip');
+
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body).model).toBe(
+      'openai/gpt-oss-120b',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

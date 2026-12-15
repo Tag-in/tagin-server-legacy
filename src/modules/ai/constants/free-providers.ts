@@ -4,12 +4,13 @@ export interface FreeProvider {
   baseUrl: string;
   keyEnv: string;
   modelEnv: string;
+  /** 모델 목록에 있으면 먼저 쓰고, 목록을 못 받으면 대신 쓰는 모델 */
   defaultModel: string;
-  /** 모델을 비워 두면 제공사의 무료 모델 목록에서 골라 돌려쓴다 (OpenRouter) */
-  listsFreeModels?: boolean;
+  /** 유료 모델도 파는 중계라 무료 모델만 골라 쓴다 */
+  freeOnly?: boolean;
 }
 
-/** 기본 순서. 요청마다 시작 위치를 돌려 부하를 나눈다. 모델은 `<NAME>_MODEL` 환경변수로 바꿀 수 있다. */
+/** 기본 순서. 요청마다 시작 위치를 돌려 부하를 나눈다. `<NAME>_MODEL` 환경변수로 모델을 하나로 고정할 수 있다. */
 export const FREE_PROVIDERS: readonly FreeProvider[] = [
   {
     name: 'gemini',
@@ -45,6 +46,6 @@ export const FREE_PROVIDERS: readonly FreeProvider[] = [
     keyEnv: 'OPENROUTER_API_KEY',
     modelEnv: 'OPENROUTER_MODEL',
     defaultModel: '',
-    listsFreeModels: true,
+    freeOnly: true,
   },
 ];
