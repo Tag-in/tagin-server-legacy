@@ -27,7 +27,7 @@ interface Failure {
   detail: string;
 }
 
-const TIMEOUT_MS = 90_000;
+const TIMEOUT_MS = 45_000;
 const COOLDOWN_MS = 60_000;
 const DAY_SECONDS = 86_400;
 
